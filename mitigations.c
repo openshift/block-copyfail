@@ -22,6 +22,7 @@ struct mitigation_flags {
 	int udp_splice;
 	int espintcp;
 	int udp_encap;
+	int ktls;
 };
 
 static void enable_all_default(struct mitigation_flags *f)
@@ -30,6 +31,7 @@ static void enable_all_default(struct mitigation_flags *f)
 	f->udp_splice = f->udp_encap = 1;
 	f->espintcp = 1;
 	f->rxrpc = 0;
+	f->ktls = 1;
 }
 
 static void enable_all_cves(struct mitigation_flags *f)
@@ -49,6 +51,7 @@ static void parse_mitigations(struct mitigation_flags *f)
 
 	f->copyfail = f->rxrpc = f->udp_splice = 0;
 	f->espintcp = f->udp_encap = 0;
+	f->ktls = 0;
 
 	char buf[256];
 	strncpy(buf, env, sizeof(buf) - 1);
@@ -68,9 +71,11 @@ static void parse_mitigations(struct mitigation_flags *f)
 			f->rxrpc = 1;
 		} else if (strcmp(tok, "CVE-2026-46300") == 0) {
 			f->espintcp = 1;
+		} else if (strcmp(tok, "CVE-2026-145930") == 0) {
+			f->ktls = 1;
 		} else {
 			fprintf(stderr, "mitigation-loader: unknown mitigation '%s', ignoring\n", tok);
-			fprintf(stderr, "  valid values: all, all-cves, CVE-2026-31431, CVE-2026-43284, CVE-2026-43500, CVE-2026-46300\n");
+			fprintf(stderr, "  valid values: all, all-cves, CVE-2026-31431, CVE-2026-43284, CVE-2026-43500, CVE-2026-46300, CVE-2026-145930\n");
 		}
 	}
 }
@@ -104,6 +109,40 @@ static int populate_init_net_ns(struct mitigations_bpf *skel)
 
 static __u64 boot_time_ns;
 
+/*
+ * The kTLS brackets attach to functions that not every kernel carries
+ * (generic_splice_sendpage was removed from mainline once splice_to_socket
+ * took over).  Loading a program whose attach target is missing fails the
+ * whole skeleton, so disable such programs before load.
+ */
+static int symbol_exists(const char *name)
+{
+	char line[512];
+	FILE *f = fopen("/proc/kallsyms", "r");
+
+	if (!f)
+		return 1; /* assume present; load will fail loudly if not */
+
+	while (fgets(line, sizeof(line), f)) {
+		char *p = strchr(line, ' ');
+		if (!p)
+			continue;
+		p = strchr(p + 1, ' ');
+		if (!p)
+			continue;
+		p++;
+		if (strncmp(p, name, strlen(name)) == 0) {
+			char c = p[strlen(name)];
+			if (c == '\n' || c == '\0' || c == '\t') {
+				fclose(f);
+				return 1;
+			}
+		}
+	}
+	fclose(f);
+	return 0;
+}
+
 static int handle_event(void *ctx, void *data, size_t len)
 {
 	if (len < sizeof(struct block_event))
@@ -122,6 +161,9 @@ static int handle_event(void *ctx, void *data, size_t len)
 	case BLOCK_REASON_UDP_SPLICE: what = "CVE-2026-43284 UDP MSG_SPLICE_PAGES";     break;
 	case BLOCK_REASON_ESPINTCP:   what = "CVE-2026-46300 TCP_ULP espintcp";         break;
 	case BLOCK_REASON_UDP_ENCAP:  what = "CVE-2026-43284 UDP_ENCAP from container"; break;
+	case BLOCK_REASON_KTLS_MORE:     what = "CVE-2026-145930 kTLS copy after MSG_MORE splice";    break;
+	case BLOCK_REASON_KTLS_INFLIGHT: what = "CVE-2026-145930 kTLS copy racing splice sendmsg";    break;
+	case BLOCK_REASON_KTLS_SYSCALL:  what = "CVE-2026-145930 kTLS copy during splice/sendfile";   break;
 	default:                      what = "unknown";                  break;
 	}
 	fprintf(stderr, "mitigation-loader: BLOCKED %s pid=%-8u comm=%.*s time=%s\n",
@@ -138,7 +180,7 @@ int main(int argc, char **argv)
 	parse_mitigations(&flags);
 
 	if (!flags.copyfail && !flags.rxrpc && !flags.udp_splice &&
-	    !flags.espintcp && !flags.udp_encap) {
+	    !flags.espintcp && !flags.udp_encap && !flags.ktls) {
 		fprintf(stderr, "mitigation-loader: no mitigations enabled, exiting\n");
 		return 1;
 	}
@@ -161,6 +203,35 @@ int main(int argc, char **argv)
 	}
 	if (!flags.udp_encap)
 		bpf_program__set_autoattach(skel->progs.block_udp_encap, false);
+	if (!flags.ktls) {
+		bpf_program__set_autoload(skel->progs.ktls_track, false);
+		bpf_program__set_autoload(skel->progs.ktls_sendmsg, false);
+		bpf_program__set_autoload(skel->progs.ktls_sendmsg_done, false);
+		bpf_program__set_autoload(skel->progs.ktls_release, false);
+		bpf_program__set_autoload(skel->progs.ktls_splice_enter, false);
+		bpf_program__set_autoload(skel->progs.ktls_splice_exit, false);
+		bpf_program__set_autoload(skel->progs.ktls_sendpage_enter, false);
+		bpf_program__set_autoload(skel->progs.ktls_sendpage_exit, false);
+	} else {
+		/* The fentry/fexit brackets target functions that not every
+		 * kernel carries.  Keep the core LSM enforcement and drop
+		 * only the missing brackets (on >= 6.5 MSG_SPLICE_PAGES makes
+		 * them redundant anyway). */
+		if (!symbol_exists("do_splice")) {
+			bpf_program__set_autoload(skel->progs.ktls_splice_enter, false);
+			bpf_program__set_autoload(skel->progs.ktls_splice_exit, false);
+			fprintf(stderr, "mitigation-loader: do_splice not found; splice() bracket disabled\n");
+		}
+		if (!symbol_exists("generic_splice_sendpage")) {
+			bpf_program__set_autoload(skel->progs.ktls_sendpage_enter, false);
+			bpf_program__set_autoload(skel->progs.ktls_sendpage_exit, false);
+			fprintf(stderr, "mitigation-loader: generic_splice_sendpage not found; sendpage bracket disabled\n");
+		}
+		if (!symbol_exists("sock_release")) {
+			bpf_program__set_autoload(skel->progs.ktls_release, false);
+			fprintf(stderr, "mitigation-loader: sock_release not found; kTLS socket cleanup disabled\n");
+		}
+	}
 
 	if (mitigations_bpf__load(skel)) {
 		fprintf(stderr, "mitigation-loader: failed to load BPF programs\n");
@@ -185,6 +256,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, " CVE-2026-43284");
 	if (flags.rxrpc)      fprintf(stderr, " CVE-2026-43500");
 	if (flags.espintcp)   fprintf(stderr, " CVE-2026-46300");
+	if (flags.ktls)       fprintf(stderr, " CVE-2026-145930");
 	fprintf(stderr, "\n");
 
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.events),
