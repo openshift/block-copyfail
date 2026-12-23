@@ -20,7 +20,24 @@ disabled by default.  Blocks:
 ESP-in-TCP page-cache write path.  Blocks:
 - **TCP\_ULP "espintcp"** globally (kTLS `"tls"` is unaffected)
 
-All mitigations are deployed as a single DaemonSet. By default the three CVEs
+**CVE-2026-145930** — Dirty Wrap (kTLS).  Privilege escalation via the kTLS
+software send path: a copy-`send()` lands in an open TLS record that holds
+pages spliced from a read-only file, overwriting its page cache.  The kTLS
+socket API itself cannot be blocked without breaking its legitimate users
+(the OpenShift router splices into kTLS sockets; sendfile over kTLS is the
+standard zero-copy pattern), so the mitigation marks a kTLS socket when a
+splice() feeding it carries **file-backed (page-cache) pipe pages** and
+denies, for unprivileged callers only:
+- **copy-send into a record that may hold file-backed pages** — the exploit
+  primitive; the mark clears when the record closes
+- **copy-send racing an in-flight splice/sendfile** into the socket
+
+Socket-buffer pages (HAProxy's zero-copy forwarding), sendfile flows, plain
+sends, and splices with closed records keep working; uid 0 / `CAP_SYS_ADMIN`
+(including the kernel TLS handshake upcall used by NVMe/TCP TLS and NFS over
+TLS) are exempt.
+
+All mitigations are deployed as a single DaemonSet. By default the four CVEs
 affecting Red Hat products are active (CVE-2026-43500 is excluded). Individual
 mitigations can be toggled via the `MITIGATIONS` environment variable on the
 DaemonSet.
@@ -40,7 +57,7 @@ oc apply -f daemonset.yaml
 # 4. Verify
 oc get pods -n openshift-cve-mitigations     # All nodes should show Running
 oc logs -n openshift-cve-mitigations -l app=kernel-ebpf-lsm-loader
-# Expected: "mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300"
+# Expected: "mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300 CVE-2026-145930"
 ```
 
 No reboots. No node drains. No pod restarts. Protection is immediate and
@@ -48,18 +65,19 @@ covers all processes on all nodes (100% coverage).
 
 ### Selecting Mitigations
 
-By default the three CVEs affecting Red Hat products are enabled
+By default the four CVEs affecting Red Hat products are enabled
 (`MITIGATIONS=all`). To enable only specific mitigations, set the `MITIGATIONS`
 environment variable to a comma-separated list of CVE numbers:
 
 | Value              | What it enables                                           |
 |--------------------|-----------------------------------------------------------|
-| `all`              | CVE-2026-31431 + CVE-2026-43284 + CVE-2026-46300 (default) |
-| `all-cves`         | All four CVEs including CVE-2026-43500                    |
+| `all`              | CVE-2026-31431 + CVE-2026-43284 + CVE-2026-46300 + CVE-2026-145930 (default) |
+| `all-cves`         | All five CVEs including CVE-2026-43500                    |
 | `CVE-2026-31431`   | CopyFail — AF\_ALG AEAD binds                            |
 | `CVE-2026-43284`   | Dirty Frag (IPsec ESP) — UDP splice + UDP\_ENCAP         |
 | `CVE-2026-43500`   | Dirty Frag (rxrpc) — AF\_RXRPC (not in `all`)            |
 | `CVE-2026-46300`   | Fragnesia — TCP\_ULP "espintcp"                          |
+| `CVE-2026-145930`  | Dirty Wrap — kTLS copy-after-splice                        |
 
 Example — enable only CopyFail and Fragnesia:
 
@@ -122,6 +140,43 @@ Page-cache corruption through ESP-in-TCP:
    on a TCP socket, enabling the same page-cache corruption.  Blocked globally;
    kTLS (`"tls"`) is unaffected.
 
+### CVE-2026-145930 — Dirty Wrap (kTLS)
+
+Page-cache corruption through the kernel TLS send path:
+
+1. **kTLS record** — after `setsockopt(TCP_ULP, "tls")` +
+   `setsockopt(SOL_TLS, TLS_TX, ...)`, the kernel packs everything sent on
+   the socket into TLS records, an `sk_msg` ring of memory pieces
+2. **splice() into the record** — `splice()` adds pages *without copying*:
+   they can be the page cache of a file the caller can only read
+3. **the wrap** — `tls_sw_sendmsg_locked()` starts its copy at a cursor left
+   behind by the splice; a carefully arranged `send()` extends the previous
+   entry instead of adding a new one, the cursor stays on an empty slot, and
+   the copy wraps around the ring into the file's page-cache pages
+
+The attacker corrupts `/usr/bin/su` in memory and executes it to gain root.
+Unlike the other mitigations here, the kTLS socket API itself cannot be
+blocked without breaking its legitimate users (the OpenShift router /
+HAProxy 3.x enables kTLS by default and splices backend pages into client
+sockets; sendfile over kTLS is the standard zero-copy pattern), so this
+mitigation tracks kTLS sockets and denies only the copy-send that can land
+in a record holding **file-backed (page-cache) pages** — the one thing the
+exploit needs and legitimate kTLS traffic never deliberately produces.  The
+mark is set when a splice() feeding a tracked socket carries file-backed
+pipe pages (page->mapping is an address_space; socket/anon/slab pages have
+none) and cleared when the record closes.  Validated against the public PoC
+([AgusNicco/DirtyWrap](https://github.com/AgusNicco/DirtyWrap) and the
+`dirtywrap` backend of [B1a0k/pcx](https://github.com/B1a0k/pcx)) on
+RHCOS 10 (kernel 6.12): the deterministic route is denied with `EPERM`,
+`/bin/su` stays intact, and ~300 requests through the OpenShift router
+(all `200`, including console and file-backed routes) produce no router
+blocks.  A `sendfile()`-based race variant is also denied.  Known residual:
+an unprivileged application that deliberately splices file-backed pages
+with `SPLICE_F_MORE` and then copy-sends into the same open record — the
+exploit's exact choreography — is denied until the record closes; and on
+kernels older than 5.14 the mitigation disables itself at load to avoid
+untested CO-RE relocations.
+
 ---
 
 ## Confirming Vulnerability on Your Cluster
@@ -173,7 +228,7 @@ oc delete namespace cve-2026-31431-test
 The BPF LSM approach hooks `socket_bind`, `socket_create`, `socket_sendmsg`,
 and `socket_setsockopt` at the kernel level to block the attack primitives used
 by CVE-2026-31431, CVE-2026-43284, CVE-2026-43500 (disabled by default),
-and CVE-2026-46300. Based on
+CVE-2026-46300, and CVE-2026-145930. Based on
 [block-copyfail](https://github.com/atgreen/block-copyfail) and
 [block-dirtyfrag](https://github.com/mrunalp/block-dirtyfrag), rewritten in C
 with libbpf for OCP deployment.
@@ -246,7 +301,7 @@ Expected:
 
 ```
 mitigation-loader: init net namespace inum=4026531840
-mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300
+mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300 CVE-2026-145930
 ```
 
 ---
@@ -276,7 +331,7 @@ oc logs -n openshift-cve-mitigations -l app=kernel-ebpf-lsm-loader
 
 ```
 mitigation-loader: init net namespace inum=4026531840
-mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300
+mitigation-loader: active mitigations: CVE-2026-31431 CVE-2026-43284 CVE-2026-46300 CVE-2026-145930
 mitigation-loader: BLOCKED CVE-2026-31431 AF_ALG AEAD bind pid=16777    comm=python3 time=2026-05-01 16:37:23
 ```
 
@@ -326,7 +381,7 @@ This confirms the BPF LSM blocks all AEAD binds while leaving other AF_ALG types
 ## Building the Image from Source
 
 ```
-mitigations.bpf.c        # BPF kernel programs (CVE-2026-31431 + CVE-2026-43284 + CVE-2026-43500 + CVE-2026-46300)
+mitigations.bpf.c        # BPF kernel programs (CVE-2026-31431 + CVE-2026-43284 + CVE-2026-43500 + CVE-2026-46300 + CVE-2026-145930)
 mitigations.c             # Userspace loader with MITIGATIONS env var parsing (accepts CVE numbers)
 mitigations.h             # Shared event struct and block reason constants
 Makefile                  # Build pipeline
