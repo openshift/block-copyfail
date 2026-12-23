@@ -22,13 +22,20 @@ ESP-in-TCP page-cache write path.  Blocks:
 
 **CVE-2026-145930** — Dirty Wrap (kTLS).  Privilege escalation via the kTLS
 software send path: a copy-`send()` lands in an open TLS record that holds
-pages spliced from a read-only file, overwriting its page cache.  Blocks only
-the dangerous pattern for unprivileged callers:
-- **copy-send after a splice that keeps the record open** (`MSG_MORE`)
+pages spliced from a read-only file, overwriting its page cache.  The kTLS
+socket API itself cannot be blocked without breaking its legitimate users
+(the OpenShift router splices into kTLS sockets; sendfile over kTLS is the
+standard zero-copy pattern), so the mitigation marks a kTLS socket when a
+splice() feeding it carries **file-backed (page-cache) pipe pages** and
+denies, for unprivileged callers only:
+- **copy-send into a record that may hold file-backed pages** — the exploit
+  primitive; the mark clears when the record closes
 - **copy-send racing an in-flight splice/sendfile** into the socket
-- splices, plain sends, and sendfile with closed records keep working;
-  uid 0 / `CAP_SYS_ADMIN` (including the kernel TLS handshake upcall used
-  by NVMe/TCP TLS and NFS over TLS) are exempt
+
+Socket-buffer pages (HAProxy's zero-copy forwarding), sendfile flows, plain
+sends, and splices with closed records keep working; uid 0 / `CAP_SYS_ADMIN`
+(including the kernel TLS handshake upcall used by NVMe/TCP TLS and NFS over
+TLS) are exempt.
 
 All mitigations are deployed as a single DaemonSet. By default the four CVEs
 affecting Red Hat products are active (CVE-2026-43500 is excluded). Individual
@@ -149,15 +156,26 @@ Page-cache corruption through the kernel TLS send path:
 
 The attacker corrupts `/usr/bin/su` in memory and executes it to gain root.
 Unlike the other mitigations here, the kTLS socket API itself cannot be
-blocked without breaking its legitimate users (sendfile over kTLS in
-web servers, NVMe/TCP TLS, NFS over TLS), so this mitigation tracks kTLS
-sockets and denies only the copy-send that lands in a record a zero-copy
-transfer is building or holding open, for unprivileged callers — the exact
-invariant the upstream fix restores.  Validated against the public PoC
+blocked without breaking its legitimate users (the OpenShift router /
+HAProxy 3.x enables kTLS by default and splices backend pages into client
+sockets; sendfile over kTLS is the standard zero-copy pattern), so this
+mitigation tracks kTLS sockets and denies only the copy-send that can land
+in a record holding **file-backed (page-cache) pages** — the one thing the
+exploit needs and legitimate kTLS traffic never deliberately produces.  The
+mark is set when a splice() feeding a tracked socket carries file-backed
+pipe pages (page->mapping is an address_space; socket/anon/slab pages have
+none) and cleared when the record closes.  Validated against the public PoC
 ([AgusNicco/DirtyWrap](https://github.com/AgusNicco/DirtyWrap) and the
 `dirtywrap` backend of [B1a0k/pcx](https://github.com/B1a0k/pcx)) on
-RHCOS 5.14: both the `splice()`- and `sendfile()`-based variants are denied
-with `EPERM` while the record-closed sendfile pattern keeps working.
+RHCOS 10 (kernel 6.12): the deterministic route is denied with `EPERM`,
+`/bin/su` stays intact, and ~300 requests through the OpenShift router
+(all `200`, including console and file-backed routes) produce no router
+blocks.  A `sendfile()`-based race variant is also denied.  Known residual:
+an unprivileged application that deliberately splices file-backed pages
+with `SPLICE_F_MORE` and then copy-sends into the same open record — the
+exploit's exact choreography — is denied until the record closes; and on
+kernels older than 5.14 the mitigation disables itself at load to avoid
+untested CO-RE relocations.
 
 ---
 

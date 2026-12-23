@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
@@ -161,9 +162,9 @@ static int handle_event(void *ctx, void *data, size_t len)
 	case BLOCK_REASON_UDP_SPLICE: what = "CVE-2026-43284 UDP MSG_SPLICE_PAGES";     break;
 	case BLOCK_REASON_ESPINTCP:   what = "CVE-2026-46300 TCP_ULP espintcp";         break;
 	case BLOCK_REASON_UDP_ENCAP:  what = "CVE-2026-43284 UDP_ENCAP from container"; break;
-	case BLOCK_REASON_KTLS_MORE:     what = "CVE-2026-145930 kTLS copy after MSG_MORE splice";    break;
-	case BLOCK_REASON_KTLS_INFLIGHT: what = "CVE-2026-145930 kTLS copy racing splice sendmsg";    break;
-	case BLOCK_REASON_KTLS_SYSCALL:  what = "CVE-2026-145930 kTLS copy during splice/sendfile";   break;
+	case BLOCK_REASON_KTLS_MORE:     what = "CVE-2026-145930 kTLS copy into record with file pages";  break;
+	case BLOCK_REASON_KTLS_INFLIGHT: what = "CVE-2026-145930 kTLS copy racing splice sendmsg";      break;
+	case BLOCK_REASON_KTLS_SYSCALL:  what = "CVE-2026-145930 kTLS copy during splice/sendfile";     break;
 	default:                      what = "unknown";                  break;
 	}
 	fprintf(stderr, "mitigation-loader: BLOCKED %s pid=%-8u comm=%.*s time=%s\n",
@@ -203,6 +204,24 @@ int main(int argc, char **argv)
 	}
 	if (!flags.udp_encap)
 		bpf_program__set_autoattach(skel->progs.block_udp_encap, false);
+	/* The kTLS mitigation reads pipe and page internals via CO-RE and
+	 * attaches to functions that not every kernel carries.  Both are
+	 * only validated on kernels >= 5.14 (RHEL 9+); on older generations
+	 * (RHEL 8 / 4.18) a failed relocation or missing symbol would fail
+	 * the whole skeleton load, taking the other mitigations down with
+	 * it.  Skip kTLS there. */
+	if (flags.ktls) {
+		struct utsname uts;
+		if (uname(&uts) == 0) {
+			int major = 0;
+			sscanf(uts.release, "%d", &major);
+			if (major < 5) {
+				flags.ktls = 0;
+				fprintf(stderr, "mitigation-loader: kernel %s: CVE-2026-145930 mitigation untested on this kernel generation, disabling it\n",
+					uts.release);
+			}
+		}
+	}
 	if (!flags.ktls) {
 		bpf_program__set_autoload(skel->progs.ktls_track, false);
 		bpf_program__set_autoload(skel->progs.ktls_sendmsg, false);

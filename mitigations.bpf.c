@@ -89,6 +89,22 @@ struct file {
 	void *private_data; /* struct socket * for socket files */
 } __attribute__((preserve_access_index));
 
+struct pipe_buffer {
+	struct page *page;
+} __attribute__((preserve_access_index));
+
+struct pipe_inode_info {
+	unsigned int head;
+	unsigned int tail;
+	unsigned int ring_size;
+	struct pipe_buffer *bufs;
+} __attribute__((preserve_access_index));
+
+struct page {
+	unsigned long flags;
+	void *mapping; /* address_space * for page-cache pages, nested anon */
+} __attribute__((preserve_access_index));
+
 #define AF_INET            2
 #define AF_INET6          10
 #define SOCK_DGRAM         2
@@ -309,42 +325,55 @@ int BPF_PROG(block_udp_encap, struct socket *sock, int level,
  * tls_sw_sendmsg_locked() starts its plaintext copy at the sk_msg cursor
  * left behind by whatever last touched the open TLS record.  After splice()
  * adds the caller's pages — which can be the page cache of a read-only file
- * — a carefully arranged copy-send() can land in those pages (CVE-2026-145930).
+ * — a carefully arranged copy-send() can land in those pages
+ * (CVE-2026-145930).
  *
- * Unlike the other mitigations in this file, blocking the syscall outright
- * (setsockopt(TLS_TX) or splices into kTLS sockets) would break legitimate
- * kTLS users: nginx/Envoy-style sendfile over kTLS, and the kernel-internal
- * kTLS of NVMe/TCP TLS and NFS over TLS.  Instead this tracks kTLS sockets
- * and denies only the flaw's invariant: a copy-send landing in a record that
- * a zero-copy transfer is building or holding open, for an unprivileged
- * caller.
+ * Blocking the kTLS socket API outright would break its legitimate users:
+ * the OpenShift router (HAProxy 3.x enables kTLS by default) splices
+ * backend-socket pages into kTLS client sockets with SPLICE_F_MORE and
+ * follows with copy sends, and sendfile() over kTLS is the standard
+ * zero-copy pattern.  What the exploit needs — and those users never
+ * produce — is *file-backed (page-cache) pages inside an open record*.
+ * That is both its target and its primitive: the wrap lands in the
+ * record's first spliced entry, and the alignment gadget requires
+ * socket-derived skb pages that sendfile() cannot stage.
  *
- * Hooks:
- *   lsm/socket_setsockopt     track sockets enabling kTLS TX (SOL_TLS/TLS_TX)
- *   lsm/socket_sendmsg        enforcement point (deny copy-send described above)
- *   fexit/sock_sendmsg        pairs the MSG_SPLICE_PAGES in-flight counter
- *   fentry+fexit/do_splice    brackets every splice() syscall writing a
- *                             tracked socket (pre-6.5 sendpage kernels)
- *   fentry+fexit/generic_splice_sendpage
- *                             brackets the socket ->splice_write funnel on
- *                             pre-6.5 kernels; covers splice() and sendfile()
- *   fexit/sock_release        drops state when the socket dies
+ * So the mitigation tracks kTLS sockets (SOL_TLS/TLS_TX) and:
+ *
+ *   - marks a socket when a splice() feeding it carries file-backed pipe
+ *     pages (pipe buffers whose page->mapping is an aligned address_space
+ *     pointer; anon/slab/frag pages have none), checked at fentry/do_splice
+ *     and fentry/generic_splice_sendpage while the destination is tracked;
+ *   - clears the mark when the record provably closes: a splice without
+ *     SPLICE_F_MORE at syscall exit, or a splice sendmsg without MSG_MORE;
+ *   - denies a copy-send while the mark is set, for unprivileged callers;
+ *   - denies a copy-send racing an in-flight splice (MSG_SPLICE_PAGES
+ *     sendmsg or a splice()/sendfile() syscall bracket), the race route.
  *
  * On kernels >= 6.5, splice()/sendfile() into a socket pass through
- * sock_sendmsg() with MSG_SPLICE_PAGES, so the LSM hook sees them directly
- * (MSG_MORE reflects SPLICE_F_MORE).  On older kernels (e.g. RHEL9 5.14) the
- * transfer goes through ->sendpage, invisible to lsm/socket_sendmsg, and only
- * the syscall brackets see it.  The race route of the public PoC requires the
- * helper thread's send() to land between two pages of exactly such a
- * transfer, so the brackets close it there.
+ * sock_sendmsg() with MSG_SPLICE_PAGES, so the LSM hook sees them
+ * directly.  On older kernels (e.g. RHEL9 5.14) the transfer goes through
+ * ->sendpage, invisible to lsm/socket_sendmsg, and only the syscall
+ * brackets see it.  The brackets attach to do_splice() (every splice()
+ * syscall) and generic_splice_sendpage() (the socket ->splice_write on
+ * pre-6.5 kernels, which also funnels sendfile()); the loader disables
+ * programs whose symbol is missing on the running kernel.
  *
  * uid 0 / CAP_SYS_ADMIN callers are exempt, keeping root services and the
- * kernel handshake upcall (tlshd, used by NVMe/TCP TLS and NFS over TLS) on
- * full kTLS behaviour.  The exploit is precisely an unprivileged caller.
+ * kernel TLS handshake upcall (tlshd, used by NVMe/TCP TLS and NFS over
+ * TLS) on full kTLS behaviour.  The exploit is precisely an unprivileged
+ * caller.
+ *
+ * Residual limitation: an unprivileged application that deliberately
+ * splices file-backed pages with SPLICE_F_MORE and then copy-sends into
+ * the same open record — the exploit's exact choreography — is denied
+ * until the record closes.  sendfile()-based flows are unaffected.
  */
 
+#define SPLICE_F_MORE 4
+
 struct ktls_sock_state {
-	__u32 last_splice_flags; /* msg_flags of the last MSG_SPLICE_PAGES sendmsg */
+	__u8  file_pages_open;   /* open record may hold file-backed pages */
 	__u32 in_flight;         /* splice sendmsg currently executing */
 	__u32 splice_syscalls;   /* splice()/sendfile() writing this socket now */
 	__u64 denied;
@@ -389,6 +418,61 @@ static __always_inline bool ktls_is_privileged(void)
 	return !!(cred->cap_effective.cap[0] & (1U << CAP_SYS_ADMIN));
 }
 
+/*
+ * True if any of the first pipe buffers holds a file-backed page.  Pipe
+ * internals are read with bpf_core_read(): the pipe arrives via
+ * file->private_data, which the verifier cannot treat as a trusted
+ * pointer.  Page-cache pages have an aligned address_space pointer in
+ * page->mapping; anonymous (vmsplice'd user memory) pages carry
+ * PAGE_MAPPING_ANON in bit 0 and slab/net-frag pages have no mapping.
+ */
+static __always_inline bool ktls_pipe_has_file_pages(struct pipe_inode_info *pipe)
+{
+	unsigned int head, tail, ring_size, occupancy;
+	struct pipe_buffer *bufs;
+	unsigned int i;
+
+	if (!pipe)
+		return false;
+	if (bpf_core_read(&head, sizeof(head), &pipe->head) < 0)
+		return false;
+	if (bpf_core_read(&tail, sizeof(tail), &pipe->tail) < 0)
+		return false;
+	if (bpf_core_read(&ring_size, sizeof(ring_size), &pipe->ring_size) < 0)
+		return false;
+	if (bpf_core_read(&bufs, sizeof(bufs), &pipe->bufs) < 0)
+		return false;
+	if (!bufs || ring_size == 0 || ring_size > 1024)
+		return false;
+
+	occupancy = head - tail;
+	if (occupancy > 16)
+		occupancy = 16;
+
+	for (i = 0; i < 16; i++) {
+		unsigned int idx = tail + i;
+		struct pipe_buffer *pb;
+		struct page *pg;
+		void *mapping;
+
+		if (i >= occupancy)
+			break;
+		if (idx >= ring_size)
+			idx -= ring_size;
+		if (idx >= ring_size)
+			continue;
+
+		pb = bufs + idx;
+		if (bpf_core_read(&pg, sizeof(pg), &pb->page) < 0 || !pg)
+			continue;
+		if (bpf_core_read(&mapping, sizeof(mapping), &pg->mapping) < 0)
+			continue;
+		if (mapping && !((unsigned long)mapping & 0x3))
+			return true;
+	}
+	return false;
+}
+
 /* track sockets that enable kTLS TX */
 SEC("lsm/socket_setsockopt")
 int BPF_PROG(ktls_track, struct socket *sock, int level,
@@ -423,44 +507,39 @@ int BPF_PROG(ktls_sendmsg, struct socket *sock, struct msghdr *msg,
 
 	if (flags & MSG_SPLICE_PAGES) {
 		/* splice()/sendfile() is putting the caller's pages into the
-		 * record.  Remember it; the fexit/sock_sendmsg program below
-		 * pairs the in-flight counter.
+		 * record.  The fexit/sock_sendmsg program below pairs the
+		 * in-flight counter.  A splice sendmsg without MSG_MORE
+		 * closes the record: any file-backed pages in it are gone.
 		 */
-		st->last_splice_flags = flags;
 		__sync_fetch_and_add(&st->in_flight, 1);
+		if (!(flags & MSG_MORE))
+			st->file_pages_open = 0;
 		return ret;
 	}
 
 	/* plain copy-send() */
 	if (ktls_is_privileged()) {
-		st->last_splice_flags = 0;
+		st->file_pages_open = 0;
 		return ret;
 	}
 
-	if (st->last_splice_flags & MSG_SPLICE_PAGES) {
-		/* copy after a splice that kept the record open (MSG_MORE):
-		 * the Dirty Wrap deterministic route (>= 6.5).  A splice that
-		 * closed the record is the normal sendfile pattern; allow it.
-		 */
-		if (st->last_splice_flags & MSG_MORE) {
-			__sync_fetch_and_add(&st->denied, 1);
-			emit_event_cookie(BLOCK_REASON_KTLS_MORE, key);
-			return -EPERM;
-		}
-		/* copy racing an in-flight splice sendmsg */
-		if (st->in_flight) {
-			__sync_fetch_and_add(&st->denied, 1);
-			emit_event_cookie(BLOCK_REASON_KTLS_INFLIGHT, key);
-			return -EPERM;
-		}
-		st->last_splice_flags = 0;
+	/* copy into a record that may hold file-backed pages: the Dirty
+	 * Wrap primitive (deterministic route and its variants). */
+	if (st->file_pages_open) {
+		__sync_fetch_and_add(&st->denied, 1);
+		emit_event_cookie(BLOCK_REASON_KTLS_MORE, key);
+		return -EPERM;
 	}
-
-	/* copy-send while a splice()/sendfile() syscall is writing this
-	 * socket: the race route on pre-6.5 sendpage kernels (and a second
-	 * line of defense on 6.5+).  No legitimate single-writer kTLS socket
-	 * sends and transfers concurrently.
-	 */
+	/* copy racing an in-flight splice sendmsg (>= 6.5) */
+	if (st->in_flight) {
+		__sync_fetch_and_add(&st->denied, 1);
+		emit_event_cookie(BLOCK_REASON_KTLS_INFLIGHT, key);
+		return -EPERM;
+	}
+	/* copy while a splice()/sendfile() syscall is writing this socket
+	 * (the race route; on pre-6.5 sendpage kernels it is the only
+	 * visible splice signal).  No legitimate single-writer kTLS socket
+	 * sends and transfers concurrently. */
 	if (st->splice_syscalls) {
 		__sync_fetch_and_add(&st->denied, 1);
 		emit_event_cookie(BLOCK_REASON_KTLS_SYSCALL, key);
@@ -499,14 +578,18 @@ int BPF_PROG(ktls_release, struct socket *sock, int ret)
 }
 
 /*
- * Bracket zero-copy transfers into tracked kTLS sockets.  `out->private_data`
- * is the struct socket * for socket files; for any other destination the map
- * lookup simply misses.  do_splice() covers every splice() syscall;
- * generic_splice_sendpage() is the socket ->splice_write on pre-6.5 kernels
- * and additionally funnels sendfile().  Both are optional: the loader
- * disables programs whose symbol is missing on the running kernel.
+ * Brackets for zero-copy transfers into tracked kTLS sockets.  For socket
+ * destinations `out->private_data` is the struct socket *, which doubles
+ * as the map key; any other destination simply misses the lookup.
+ *
+ * Entering such a transfer: count it (race-route enforcement) and, when
+ * the source pipe holds file-backed pages, mark the socket — the record
+ * is about to contain page-cache pages.  Leaving it: uncount, and clear
+ * the mark when the caller did not ask to keep the record open
+ * (no SPLICE_F_MORE): the record closed and the pages were flushed.
  */
-static __always_inline void ktls_bracket_splice(struct file *out, int delta)
+static __always_inline void ktls_bracket_enter(void *pipe_ptr,
+					       struct file *out)
 {
 	__u64 key = (__u64)out->private_data;
 	struct ktls_sock_state *st;
@@ -515,18 +598,33 @@ static __always_inline void ktls_bracket_splice(struct file *out, int delta)
 	if (!st)
 		return;
 
-	if (delta > 0) {
-		__sync_fetch_and_add(&st->splice_syscalls, 1);
-	} else if (st->splice_syscalls) {
-		__sync_fetch_and_add(&st->splice_syscalls, -1);
-	}
+	__sync_fetch_and_add(&st->splice_syscalls, 1);
+	if (ktls_pipe_has_file_pages((struct pipe_inode_info *)pipe_ptr))
+		st->file_pages_open = 1;
 }
 
+static __always_inline void ktls_bracket_exit(struct file *out,
+					      __u32 flags)
+{
+	__u64 key = (__u64)out->private_data;
+	struct ktls_sock_state *st;
+
+	st = bpf_map_lookup_elem(&ktls_socks, &key);
+	if (!st)
+		return;
+
+	if (st->splice_syscalls)
+		__sync_fetch_and_add(&st->splice_syscalls, -1);
+	if (!(flags & SPLICE_F_MORE))
+		st->file_pages_open = 0;
+}
+
+/* do_splice(): every splice() syscall (including io_uring) */
 SEC("fentry/do_splice")
 int BPF_PROG(ktls_splice_enter, struct file *in, void *off_in,
 	     struct file *out, void *off_out, __u64 len, __u32 flags)
 {
-	ktls_bracket_splice(out, +1);
+	ktls_bracket_enter(in->private_data, out);
 	return 0;
 }
 
@@ -535,15 +633,17 @@ int BPF_PROG(ktls_splice_exit, struct file *in, void *off_in,
 	     struct file *out, void *off_out, __u64 len, __u32 flags,
 	     int ret)
 {
-	ktls_bracket_splice(out, -1);
+	ktls_bracket_exit(out, flags);
 	return 0;
 }
 
+/* generic_splice_sendpage(): the socket ->splice_write on pre-6.5
+ * kernels; funnels both splice() and sendfile() */
 SEC("fentry/generic_splice_sendpage")
 int BPF_PROG(ktls_sendpage_enter, void *pipe, struct file *out, void *ppos,
 	     __u64 len, __u32 flags)
 {
-	ktls_bracket_splice(out, +1);
+	ktls_bracket_enter(pipe, out);
 	return 0;
 }
 
@@ -551,7 +651,7 @@ SEC("fexit/generic_splice_sendpage")
 int BPF_PROG(ktls_sendpage_exit, void *pipe, struct file *out, void *ppos,
 	     __u64 len, __u32 flags, int ret)
 {
-	ktls_bracket_splice(out, -1);
+	ktls_bracket_exit(out, flags);
 	return 0;
 }
 
