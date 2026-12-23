@@ -584,9 +584,8 @@ int BPF_PROG(ktls_release, struct socket *sock, int ret)
  *
  * Entering such a transfer: count it (race-route enforcement) and, when
  * the source pipe holds file-backed pages, mark the socket — the record
- * is about to contain page-cache pages.  Leaving it: uncount, and clear
- * the mark when the caller did not ask to keep the record open
- * (no SPLICE_F_MORE): the record closed and the pages were flushed.
+ * is about to contain page-cache pages.  Leaving it: uncount and clear
+ * the mark when the record provably closed (see ktls_bracket_exit).
  */
 static __always_inline void ktls_bracket_enter(void *pipe_ptr,
 					       struct file *out)
@@ -603,8 +602,17 @@ static __always_inline void ktls_bracket_enter(void *pipe_ptr,
 		st->file_pages_open = 1;
 }
 
+/*
+ * Leaving it: uncount, and clear the mark when the record provably
+ * closed.  On pre-6.5 sendpage kernels (where generic_splice_sendpage
+ * exists) a completed splice always closes the record — the last page
+ * closes it, which is why the race route there needs a send to land
+ * between two pages — so its bracket clears unconditionally.  On >= 6.5
+ * (do_splice only) the record survives the syscall when the caller
+ * passed SPLICE_F_MORE, so the mark is kept only in that case.
+ */
 static __always_inline void ktls_bracket_exit(struct file *out,
-					      __u32 flags)
+					      __u32 flags, bool always_clear)
 {
 	__u64 key = (__u64)out->private_data;
 	struct ktls_sock_state *st;
@@ -615,7 +623,7 @@ static __always_inline void ktls_bracket_exit(struct file *out,
 
 	if (st->splice_syscalls)
 		__sync_fetch_and_add(&st->splice_syscalls, -1);
-	if (!(flags & SPLICE_F_MORE))
+	if (always_clear || !(flags & SPLICE_F_MORE))
 		st->file_pages_open = 0;
 }
 
@@ -633,7 +641,7 @@ int BPF_PROG(ktls_splice_exit, struct file *in, void *off_in,
 	     struct file *out, void *off_out, __u64 len, __u32 flags,
 	     int ret)
 {
-	ktls_bracket_exit(out, flags);
+	ktls_bracket_exit(out, flags, false);
 	return 0;
 }
 
@@ -651,7 +659,7 @@ SEC("fexit/generic_splice_sendpage")
 int BPF_PROG(ktls_sendpage_exit, void *pipe, struct file *out, void *ppos,
 	     __u64 len, __u32 flags, int ret)
 {
-	ktls_bracket_exit(out, flags);
+	ktls_bracket_exit(out, flags, true);
 	return 0;
 }
 
